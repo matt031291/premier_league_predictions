@@ -705,6 +705,16 @@ def keep_alive():
     if not gameweek_teams:
         return "I'm alive!", 200
 
+    if gameweek_teams.start_time is None:
+        # Previous round is already scored; only (re)try generating the next one, never re-score.
+        try:
+            if generate_teams_auto():
+                return "generated teams", 200
+        except Exception as e:
+            logger.error(f"keep-alive team generation retry failed: {e}", exc_info=True)
+            db.session.rollback()
+        return "waiting for next round's odds", 200
+
     start_time = gameweek_teams.start_time
     end_time = gameweek_teams.end_time
     deadline = start_time   # picks lock exactly at kickoff
@@ -725,8 +735,6 @@ def keep_alive():
         try:
             logger.info("End time passed — updating scores and generating new teams")
             update_scores()
-            generate_teams_auto()
-            return "updated scores",200
         except Exception as e:
             logger.error(f"keep-alive score update failed: {e}", exc_info=True)
             db.session.rollback()
@@ -735,6 +743,17 @@ def keep_alive():
                 r.end_time = original_end
                 db.session.commit()
             return f"failed updating scores: {e}", 500
+        try:
+            generate_teams_auto()
+        except Exception as e:
+            # Scores are committed — restoring end_time here would double-score the round.
+            logger.error(f"keep-alive team generation failed: {e}", exc_info=True)
+            db.session.rollback()
+            r = GameWeekTeams.query.first()
+            if r:
+                r.start_time = None
+                db.session.commit()
+        return "updated scores",200
 
     if now > deadline:
         row = GameWeekTeams.query.first()
@@ -945,6 +964,8 @@ def _store_next_start_times(current_round):
     db.session.commit()
 
 def generate_teams_auto():
+    """Returns False when the round's odds aren't scrapeable yet; the gameweek row is then left
+    with start_time NULL so /keep-alive retries generation on later polls."""
     current_user = User.query.filter_by(username='admin').first()
     if current_user.previous_results is None:
         round = 1
@@ -953,64 +974,42 @@ def generate_teams_auto():
     else:
         round = len(json.loads(current_user.previous_results)) +len(json.loads(current_user.delayed_matches)) 
 
-    # Example function call to generate new game week teams
     new_teams,exp_points, start_gameweek, end_gameweek = get_gameweek_teams(round)
+    if not new_teams or start_gameweek is None:
+        logger.warning(f"No teams scraped for round {round} yet — will retry on next keep-alive")
+        gw = GameWeekTeams.query.first()
+        if gw:
+            gw.data = json.dumps({})
+            gw.start_time = None
+            db.session.commit()
+        return False
+
     teams_for_db = {key.split('_')[0]:value for key,value in new_teams.items()}
     ex_points_for_db = {key.split('_')[0]:value for key,value in exp_points.items()}
 
     update_gameweek_teams(new_teams, start_gameweek, end_gameweek, None)
     _store_next_start_times(round)
-    # Update all users with new teams (example logic)
-    gameweek_entry = GameweekStats(
-        gameweek=round,
-        gold=json.dumps(teams_for_db),
-        points=json.dumps({}),
-        ex_points = json.dumps(ex_points_for_db),
-        goal_difference = json.dumps({}),
-    )
-    db.session.add(gameweek_entry)
+    stats = GameweekStats.query.filter_by(gameweek=round).first()
+    if stats is None:
+        stats = GameweekStats(gameweek=round, points=json.dumps({}), goal_difference=json.dumps({}))
+        db.session.add(stats)
+    stats.gold = json.dumps(teams_for_db)
+    stats.ex_points = json.dumps(ex_points_for_db)
     db.session.commit()
     users = User.query.all()
     for user in users:
-        user.team_choice = None  # Reset team choice
+        user.team_choice = None
     db.session.commit()
+    return True
     
 @app.route('/generate_teams', methods=['POST'])
 @login_required
 def generate_teams():
     if current_user.username == 'admin':
-        if current_user.previous_results is None:
-            round = 1
-        elif current_user.delayed_matches is None:
-            round = len(json.loads(current_user.previous_results)) + 1
+        if generate_teams_auto():
+            flash('New teams generated successfully.', 'success')
         else:
-            round = len(json.loads(current_user.previous_results)) +len(json.loads(current_user.delayed_matches)) 
-
-        print (round)
-        # Example function call to generate new game week teams
-        new_teams,exp_points, start_gameweek, end_gameweek = get_gameweek_teams(round)
-        update_gameweek_teams(new_teams, start_gameweek, end_gameweek, None)
-        _store_next_start_times(round)
-        teams_for_db = {key.split('_')[0]:value for key,value in new_teams.items()}
-        ex_points_for_db = {key.split('_')[0]:value for key,value in exp_points.items()}
-
-        gameweek_entry = GameweekStats(
-            gameweek=round,
-            gold=json.dumps(teams_for_db),
-            points=json.dumps({}),
-            ex_points = json.dumps(ex_points_for_db),
-            goal_difference= json.dumps({}),
-
-        )
-        db.session.add(gameweek_entry)
-        db.session.commit()
-        # Update all users with new teams (example logic)
-        users = User.query.all()
-        for user in users:
-            user.team_choice = None  # Reset team choice
-        db.session.commit()
-
-        flash('New teams generated successfully.', 'success')
+            flash('No odds available for the next round yet; keep-alive will retry.', 'error')
     else:
         flash('Unauthorized access.', 'error')
 
